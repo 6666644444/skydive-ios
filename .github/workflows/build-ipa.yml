@@ -109,6 +109,16 @@ jobs:
                   ),
               ],
           )
+
+          patch_exact(
+              'Examples/CellUseDemo/ContinuedWork.swift',
+              [
+                  (
+                      '                try await BGTaskScheduler.shared.submitTaskRequest(request)\n',
+                      '                try BGTaskScheduler.shared.submit(request)\n',
+                  ),
+              ],
+          )
           PY
           fi
           rustup toolchain install 1.95.0 --profile minimal
@@ -156,17 +166,16 @@ jobs:
               data = binary.read_bytes()
               if b'AVConference.framework/' in data or b'DHAVConferenceReceiver' in data:
                   raise SystemExit(f'Unexpected private AVConference receiver in {binary.name}')
-          out = Path('.build/Skydive-iOS-unsigned.ipa')
-          with zipfile.ZipFile(out, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
-              for p in sorted(app.rglob('*')):
-                  arc = 'Payload/CellUseDemo.app/' + p.relative_to(app).as_posix()
-                  if p.is_symlink():
-                      zi = zipfile.ZipInfo(arc)
-                      zi.create_system = 3
-                      zi.external_attr = (stat.S_IFLNK | 0o777) << 16
-                      zf.writestr(zi, str(p.readlink()))
-                  elif p.is_file():
-                      zf.write(p, arc)
+          out = Path('.build/Skydive-iOS-unsigned.ipa').resolve()
+          stage = Path('.build/ipa-stage')
+          if stage.exists():
+              import shutil
+              shutil.rmtree(stage)
+          (stage / 'Payload').mkdir(parents=True)
+          subprocess.check_call(['cp', '-a', str(app), str(stage / 'Payload' / 'CellUseDemo.app')])
+          if out.exists():
+              out.unlink()
+          subprocess.check_call(['zip', '-qry', str(out), 'Payload'], cwd=str(stage))
           print('Created:', out, out.stat().st_size, 'bytes')
           PY
 
