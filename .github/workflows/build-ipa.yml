@@ -38,12 +38,13 @@ jobs:
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
-      - name: Bootstrap and adapt SDK target if Xcode 26
+      - name: Bootstrap and adapt SDK/Swift 6.3 if Xcode 26
         run: |
           python3 Scripts/test-bootstrap.py
           python3 Scripts/bootstrap.py
-          if xcodebuild -version | grep -q '^Xcode 26\.'; then
-            echo 'Adapting deployment target 27.0 -> 26.0 for Xcode 26 SDK...'
+          XCODE_VER="$(xcodebuild -version)"
+          if printf '%s\n' "$XCODE_VER" | grep -E '^Xcode 26\.' >/dev/null; then
+            echo 'Adapting deployment target 27.0 -> 26.0 and Swift 6.3 typed-throws closures...'
             sed -i '' 's/27\.0/26.0/g' project.yml Runtime/Package.swift
             sed -i '' -e 's/swift-tools-version: 6.4/swift-tools-version: 6.3/' \
               -e 's/\.iOS(\.v27)/.iOS(.v26)/' .build/devicehub/Packages/DeviceHubKit/Package.swift
@@ -52,9 +53,71 @@ jobs:
             sed -i '' -e 's/EXPECTED_MINIMUM="27.0"/EXPECTED_MINIMUM="26.0"/' \
               -e 's/iOS 27/iOS 26/g' -e 's/Simulator 27/Simulator 26/g' \
               .build/devicehub/Scripts/verify-protocol-xcframework.sh
+            python3 - <<'PY'
+          from pathlib import Path
+
+          def patch_exact(path_str, replacements):
+              p = Path(path_str)
+              txt = p.read_text(encoding='utf-8')
+              for old, new in replacements:
+                  n = txt.count(old)
+                  assert n == 1, f'{path_str}: expected 1 match for {old!r}, got {n}'
+                  txt = txt.replace(old, new, 1)
+              p.write_text(txt, encoding='utf-8')
+              print(f'Patched {path_str} ({len(replacements)} hunks)')
+
+          patch_exact(
+              '.build/devicehub/Packages/DeviceHubKit/Sources/DeviceHubTransport/NativeSessionLifecycle.swift',
+              [
+                  (
+                      '            throws(NativeSessionFailure) -> Void = { _ in\n',
+                      '            throws(NativeSessionFailure) -> Void = { (_: NativeRemoteSessionRequest) async throws(NativeSessionFailure) -> Void in\n',
+                  ),
+              ],
+          )
+
+          patch_exact(
+              '.build/devicehub/Sources/DeviceHubLive/DeviceHubNativeSessionClient.swift',
+              [
+                  (
+                      '        let makePairing:\n            @Sendable (NativePairingSessionRequest) async\n            throws(NativeSessionFailure) -> NativeSession = { request in\n',
+                      '        let makePairing:\n            @Sendable (NativePairingSessionRequest) async\n            throws(NativeSessionFailure) -> NativeSession = { (request: NativePairingSessionRequest) async throws(NativeSessionFailure) -> NativeSession in\n',
+                  ),
+                  (
+                      '        let makeRemote:\n            @Sendable (NativeRemoteSessionRequest) async\n            throws(NativeSessionFailure) -> NativeSession = { request in\n',
+                      '        let makeRemote:\n            @Sendable (NativeRemoteSessionRequest) async\n            throws(NativeSessionFailure) -> NativeSession = { (request: NativeRemoteSessionRequest) async throws(NativeSessionFailure) -> NativeSession in\n',
+                  ),
+                  (
+                      '        let verifyRemote:\n            @Sendable (NativeRemoteSessionRequest) async\n            throws(NativeSessionFailure) -> Void = { request in\n',
+                      '        let verifyRemote:\n            @Sendable (NativeRemoteSessionRequest) async\n            throws(NativeSessionFailure) -> Void = { (request: NativeRemoteSessionRequest) async throws(NativeSessionFailure) -> Void in\n',
+                  ),
+                  (
+                      '        let start:\n            @Sendable () async throws(NativeSessionFailure) -> Void = {\n',
+                      '        let start:\n            @Sendable () async throws(NativeSessionFailure) -> Void = { () async throws(NativeSessionFailure) -> Void in\n',
+                  ),
+                  (
+                      '        let completePersistence: PersistenceOperation = { requestID, outcome in\n',
+                      '        let completePersistence: PersistenceOperation = { (requestID: NativePersistenceRequestID, outcome: NativePersistenceOutcome) async throws(NativeSessionFailure) -> Void in\n',
+                  ),
+                  (
+                      '        let send:\n            @Sendable (DeviceCommand) async\n            throws(NativeSessionFailure) -> Void = { command in\n',
+                      '        let send:\n            @Sendable (DeviceCommand) async\n            throws(NativeSessionFailure) -> Void = { (command: DeviceCommand) async throws(NativeSessionFailure) -> Void in\n',
+                  ),
+                  (
+                      '        let cancel:\n            @Sendable () async throws(NativeSessionFailure) -> Void = {\n',
+                      '        let cancel:\n            @Sendable () async throws(NativeSessionFailure) -> Void = { () async throws(NativeSessionFailure) -> Void in\n',
+                  ),
+              ],
+          )
+          PY
           fi
           rustup toolchain install 1.95.0 --profile minimal
           rustup target add --toolchain 1.95.0 aarch64-apple-ios aarch64-apple-ios-sim
+
+      - uses: actions/cache@v4
+        with:
+          path: .build/glide-pairing/Rust/.build/cargo
+          key: ffi-${{ runner.arch }}-${{ hashFiles('dependencies.json', 'Scripts/build-glide-pairing.sh') }}
 
       - name: Build Rust FFI (glide-pairing)
         run: RUSTUP_TOOLCHAIN=1.95.0 bash Scripts/build-glide-pairing.sh
@@ -73,7 +136,7 @@ jobs:
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath .build/DerivedData \
             ONLY_ACTIVE_ARCH=NO ENABLE_DEBUG_DYLIB=NO CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log || {
-              grep -m 30 'error:' build.log || tail -n 80 build.log
+              grep -m 50 'error:' build.log || tail -n 100 build.log
               exit 1
             }
 
