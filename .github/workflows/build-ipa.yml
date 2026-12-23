@@ -7,8 +7,8 @@ permissions:
   contents: read
 jobs:
   build-ipa:
-    runs-on: macos-26
-    timeout-minutes: 45
+    runs-on: macos-26-intel
+    timeout-minutes: 60
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -25,7 +25,13 @@ jobs:
           done
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
-          brew install xcodegen ripgrep
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o gen.zip
+          curl -fsSL --retry 3 https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-apple-darwin.tar.gz -o rg.tar.gz
+          unzip -q gen.zip
+          tar xzf rg.tar.gz
+          dirname "$(find "$PWD" -type f -name xcodegen | head -1)" >> "$GITHUB_PATH"
+          echo "$PWD/ripgrep-16.0.0-x86_64-apple-darwin" >> "$GITHUB_PATH"
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
             sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
@@ -56,16 +62,17 @@ jobs:
       - name: Generate Xcode project and resolve packages
         run: |
           xcodegen generate --spec project.yml
-          xcodebuild -resolvePackageDependencies -project CellUseDemo.xcodeproj -scheme CellUseDemo
+          xcodebuild -resolvePackageDependencies -derivedDataPath .build/DerivedData -project CellUseDemo.xcodeproj -scheme CellUseDemo
 
       - name: Build unsigned Release iOS app
         shell: bash
         run: |
+          set -o pipefail
           xcodebuild -quiet -project CellUseDemo.xcodeproj -scheme CellUseDemo \
             -skipMacroValidation \
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath .build/DerivedData \
-            ARCHS=arm64 ENABLE_DEBUG_DYLIB=NO CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log || {
+            ONLY_ACTIVE_ARCH=NO ENABLE_DEBUG_DYLIB=NO CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log || {
               grep -m 30 'error:' build.log || tail -n 80 build.log
               exit 1
             }
@@ -73,10 +80,15 @@ jobs:
       - name: Package unsigned IPA
         run: |
           python3 - <<'PY'
-          import stat, zipfile
+          import stat, subprocess, zipfile
           from pathlib import Path
           app = Path('.build/DerivedData/Build/Products/Release-iphoneos/CellUseDemo.app')
           assert app.is_dir() and (app / 'CellUseDemo').is_file(), f'Missing {app}'
+          print('Main binary arch:', subprocess.check_output(['lipo', '-info', str(app / 'CellUseDemo')], text=True).strip())
+          for ext in sorted((app / 'PlugIns').glob('*.appex')) if (app / 'PlugIns').is_dir() else []:
+              exe = ext / ext.stem
+              if exe.is_file():
+                  print('Extension arch:', ext.name, subprocess.check_output(['lipo', '-info', str(exe)], text=True).strip())
           for binary in [app / 'CellUseDemo', *app.glob('*.dylib')]:
               data = binary.read_bytes()
               if b'AVConference.framework/' in data or b'DHAVConferenceReceiver' in data:
